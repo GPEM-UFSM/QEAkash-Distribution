@@ -145,46 +145,151 @@ describe <- function(v) {
     SD = s, CV = 100 * s / m, skewness = mean((v - m)^3) / s^3, kurtosis = mean((v - m)^4) / s^4 - 3)
 }
 
-# ---------------------------------------- regression: log f, log S and F
-LOGPDF <- list(
-  QEAKASH = function(y, mu, s) {
-    a <- log(tau) / akash_logG(mu, s)
-    log(a) + 3 * log(s) - log(s^2 + 2) + log1p(y^2) - s * y + (a - 1) * akash_logG(y, s) },
-  BURRX = function(y, mu, s) {
-    a <- log(tau) / log(-expm1(-(s * mu)^2))
-    log(a) + log(2) + 2 * log(s) + log(y) - (s * y)^2 + (a - 1) * log(-expm1(-(s * y)^2)) },
-  WEIBULL = function(y, mu, s)
-    log(s) + log(-log(1 - tau)) - s * log(mu) + (s - 1) * log(y) - (-log(1 - tau)) * (y / mu)^s,
-  LLOGIS = function(y, mu, s)
-    log(s) + log(tau / (1 - tau)) + (s - 1) * log(y) - s * log(mu) - 2 * log(1 + (tau / (1 - tau)) * (y / mu)^s),
-  LNORM = function(y, mu, s)
-    -log(y) - log(s) - 0.5 * log(2 * pi) - (log(y) - log(mu) + s * qnorm(tau))^2 / (2 * s^2))
-LOGCDF <- list(
-  QEAKASH = function(q, mu, s) log(tau) / akash_logG(mu, s) * akash_logG(q, s),
-  BURRX = function(q, mu, s) log(tau) / log(-expm1(-(s * mu)^2)) * log(-expm1(-(s * q)^2)),
-  WEIBULL = function(q, mu, s) log(-expm1(log(1 - tau) * (q / mu)^s)),
-  LLOGIS = function(q, mu, s) { u <- (tau / (1 - tau)) * (q / mu)^s; log(u) - log1p(u) },
-  LNORM = function(q, mu, s) pnorm((log(q) - log(mu)) / s + qnorm(tau), log.p = TRUE))
-LOGSURV <- list(
-  QEAKASH = function(q, mu, s) log(-expm1(LOGCDF$QEAKASH(q, mu, s))),
-  BURRX = function(q, mu, s) log(-expm1(LOGCDF$BURRX(q, mu, s))),
-  WEIBULL = function(q, mu, s) log(1 - tau) * (q / mu)^s,
-  LLOGIS = function(q, mu, s) -log1p((tau / (1 - tau)) * (q / mu)^s),
-  LNORM = function(q, mu, s) pnorm((log(q) - log(mu)) / s + qnorm(tau), lower.tail = FALSE, log.p = TRUE))
+suppressPackageStartupMessages({library(gamlss); library(gamlss.cens); library(survival)})
+
+# ------------------------ regression: gamlss families (also right-censored)
+REG_LOGLIK <- list(
+  QEAKASH = expression(
+    log(log(tau) / log(1 - (1 + sigma*mu*(sigma*mu + 2)/(sigma^2 + 2)) * exp(-sigma*mu))) +
+      3*log(sigma) - log(sigma^2 + 2) + log(1 + y^2) - sigma*y +
+      (log(tau) / log(1 - (1 + sigma*mu*(sigma*mu + 2)/(sigma^2 + 2)) * exp(-sigma*mu)) - 1) *
+      log(1 - (1 + sigma*y*(sigma*y + 2)/(sigma^2 + 2)) * exp(-sigma*y))),
+  BURRX = expression(
+    log(log(tau)/log(1 - exp(-(sigma * mu)^2))) + log(2) + 2 * log(sigma) + log(y) -
+      (sigma * y)^2 + (log(tau)/log(1 - exp(-(sigma * mu)^2)) - 1) * log(1 - exp(-(sigma * y)^2))),
+  WEIBULL = expression(
+    log(sigma) +
+      log(-log(1 - tau)) -
+      sigma * log(mu) +
+      (sigma - 1) * log(y) -
+      (-log(1 - tau)) * (y / mu)^sigma),
+  LLOGIS = expression(
+    log(sigma) + log(tau/(1 - tau)) + (sigma - 1) * log(y) - sigma * log(mu) -
+      2 * log(1 + (tau/(1 - tau)) * (y/mu)^sigma)),
+  LNORM = expression(
+    -log(y) - log(sigma) - 0.5 * log(2 * pi) -
+      (log(y) - log(mu) + sigma * zt)^2/(2 * sigma^2)))
+
+logG_mix <- function(x, sigma) {
+  sx <- sigma * x
+  l0 <- log1p(sx * (sx + 2) / (sigma^2 + 2)) - sx
+  Gm <- (sigma^2 * (-expm1(-sx)) + 2 * pgamma(sx, 3)) / (sigma^2 + 2)
+  ifelse(l0 < -0.7, log1p(-exp(l0)), log(Gm))
+}
+dQEAKASH_reg <- function(y, mu, sigma, log = FALSE) {
+  a  <- log(tau) / logG_mix(mu, sigma)
+  lf <- log(a) + 3*log(sigma) - log(sigma^2 + 2) + log1p(y^2) - sigma*y + (a - 1) * logG_mix(y, sigma)
+  if (log) lf else exp(lf)
+}
+pQEAKASH_reg <- function(q, mu, sigma, lower.tail = TRUE, log.p = FALSE) {
+  lF <- log(tau) / logG_mix(mu, sigma) * logG_mix(q, sigma)
+  out <- if (lower.tail) lF else log(-expm1(lF))
+  if (log.p) out else exp(out)
+}
+dBURRX_reg <- function(y, mu, sigma, log = FALSE) {
+  a  <- log(tau) / log(-expm1(-(sigma * mu)^2))
+  lf <- log(a) + log(2) + 2 * log(sigma) + log(y) - (sigma * y)^2 + (a - 1) * log(-expm1(-(sigma * y)^2))
+  if (log) lf else exp(lf)
+}
+pBURRX_reg <- function(q, mu, sigma, lower.tail = TRUE, log.p = FALSE) {
+  lF <- log(tau) / log(-expm1(-(sigma * mu)^2)) * log(-expm1(-(sigma * q)^2))
+  out <- if (lower.tail) lF else log(-expm1(lF))
+  if (log.p) out else exp(out)
+}
+dWEIBULL_reg <- function(y, mu, sigma, log = FALSE) {
+  lf <- eval(REG_LOGLIK$WEIBULL[[1]])
+  if (log) lf else exp(lf)
+}
+pWEIBULL_reg <- function(q, mu, sigma, lower.tail = TRUE, log.p = FALSE) {
+  H <- -log(1 - tau) * (q / mu)^sigma
+  out <- if (lower.tail) log(-expm1(-H)) else -H
+  if (log.p) out else exp(out)
+}
+dLLOGIS_reg <- function(y, mu, sigma, log = FALSE) {
+  lf <- eval(REG_LOGLIK$LLOGIS[[1]])
+  if (log) lf else exp(lf)
+}
+pLLOGIS_reg <- function(q, mu, sigma, lower.tail = TRUE, log.p = FALSE) {
+  u <- (tau/(1 - tau)) * (q/mu)^sigma
+  out <- if (lower.tail) log(u) - log1p(u) else -log1p(u)
+  if (log.p) out else exp(out)
+}
+dLNORM_reg <- function(y, mu, sigma, log = FALSE) {
+  zt <- qnorm(tau)
+  lf <- eval(REG_LOGLIK$LNORM[[1]])
+  if (log) lf else exp(lf)
+}
+pLNORM_reg <- function(q, mu, sigma, lower.tail = TRUE, log.p = FALSE) {
+  z <- (log(q) - log(mu))/sigma + qnorm(tau)
+  out <- pnorm(z, lower.tail = lower.tail, log.p = TRUE)
+  if (log.p) out else exp(out)
+}
+quantile_reg <- function(qf) function(p, mu, sigma, lower.tail = TRUE, log.p = FALSE) {
+  if (log.p) p <- exp(p)
+  if (!lower.tail) p <- 1 - p
+  qf(p, mu, sigma)
+}
+qQEAKASH_reg <- quantile_reg(function(p, mu, sigma) {
+  n <- max(length(p), length(mu), length(sigma))
+  p <- rep_len(p, n); mu <- rep_len(mu, n); sigma <- rep_len(sigma, n)
+  vapply(seq_len(n), function(i) {
+    a <- log(tau) / logG_mix(mu[i], sigma[i])
+    exp(uniroot(function(lx) a * logG_mix(exp(lx), sigma[i]) - log(p[i]),
+                c(-700, log(1e3 / sigma[i] + 10 * mu[i])), tol = 1e-12, extendInt = "upX")$root)
+  }, numeric(1))
+})
+qBURRX_reg <- quantile_reg(function(p, mu, sigma) sqrt(-log1p(-p^(log(-expm1(-(sigma * mu)^2)) / log(tau)))) / sigma)
+qWEIBULL_reg <- quantile_reg(function(p, mu, sigma) mu * (-log(1 - p) / (-log(1 - tau)))^(1 / sigma))
+qLLOGIS_reg <- quantile_reg(function(p, mu, sigma) mu * (p / ((tau/(1 - tau)) * (1 - p)))^(1 / sigma))
+qLNORM_reg <- quantile_reg(function(p, mu, sigma) mu * exp(sigma * (qnorm(p) - qnorm(tau))))
+
+# gamlss family <FAM>_reg with derivatives of log f by D(), and its
+# right-censored version <FAM>_regrc (gamlss.cens::gen.cens)
+make_reg_family <- function(fam) {
+  name <- paste0(fam, "_reg"); ll <- REG_LOGLIK[[fam]]
+  dm <- D(ll, "mu"); ds <- D(ll, "sigma")
+  ex <- list(d1m = dm, d1s = ds, d2mm = D(dm, "mu"), d2ss = D(ds, "sigma"), d2ms = D(dm, "sigma"))
+  ev <- function(e, y, mu, sigma) eval(e, list(y = y, mu = mu, sigma = sigma, zt = qnorm(tau)))
+  assign(paste0(name, "_der"), lapply(ex, function(e) function(y, mu, sigma) ev(e, y, mu, sigma)), envir = globalenv())
+  f <- eval(substitute(function(mu.link = "log", sigma.link = "log") {
+    mstats <- checklink("mu.link", NAME, substitute(mu.link), c("logit", "probit", "cloglog", "identity", "log", "own"))
+    dstats <- checklink("sigma.link", NAME, substitute(sigma.link), c("inverse", "log", "identity", "own"))
+    structure(list(family = c(NAME, NAME), parameters = list(mu = TRUE, sigma = TRUE), nopar = 2, type = "Continuous",
+      mu.link = as.character(substitute(mu.link)), sigma.link = as.character(substitute(sigma.link)),
+      mu.linkfun = mstats$linkfun, sigma.linkfun = dstats$linkfun, mu.linkinv = mstats$linkinv,
+      sigma.linkinv = dstats$linkinv, mu.dr = mstats$mu.eta, sigma.dr = dstats$mu.eta,
+      dldm = function(y, mu, sigma) DER$d1m(y, mu, sigma),
+      d2ldm2 = function(y, mu, sigma) pmin(DER$d2mm(y, mu, sigma), -1e-15),
+      dldd = function(y, mu, sigma) DER$d1s(y, mu, sigma),
+      d2ldd2 = function(y, mu, sigma) pmin(DER$d2ss(y, mu, sigma), -1e-15),
+      d2ldmdd = function(y, mu, sigma) { d <- DER$d2ms(y, mu, sigma); d[is.na(d)] <- 0; d },
+      G.dev.incr = function(y, mu, sigma, ...) -2 * DFUN(y, mu, sigma, log = TRUE),
+      rqres = expression(rqres(pfun = PFUN, type = "Continuous", y = y, mu = mu, sigma = sigma)),
+      mu.initial = expression(mu <- rep(quantile(y, probs = tau, names = FALSE), length(y))),
+      sigma.initial = expression(sigma <- rep(1, length(y))),
+      mu.valid = function(mu) all(mu > 0), sigma.valid = function(sigma) all(sigma > 0),
+      y.valid = function(y) all(y > 0)), class = c("gamlss.family", "family"))
+  }, list(NAME = name, DER = as.name(paste0(name, "_der")), DFUN = as.name(paste0("d", name)),
+          PFUN = paste0("p", name))), globalenv())
+  assign(name, f, envir = globalenv())
+  invisible(capture.output(eval(call("gen.cens", as.name(name), type = "right"), globalenv())))
+}
+REG_FAMILIES <- c("QEAKASH", "BURRX", "WEIBULL", "LLOGIS", "LNORM")
+for (f in REG_FAMILIES) make_reg_family(f)
 
 nll_family <- function(fam, X1, X2, y, d) {
   p1 <- ncol(X1); i1 <- d == 1
+  df <- get(paste0("d", fam, "_reg")); pf <- get(paste0("p", fam, "_reg"))
   function(th) {
     mu <- exp(drop(X1 %*% th[1:p1])); s <- exp(drop(X2 %*% th[-(1:p1)]))
-    v <- suppressWarnings(c(LOGPDF[[fam]](y[i1], mu[i1], s[i1]),
-                            if (any(!i1)) LOGSURV[[fam]](y[!i1], mu[!i1], s[!i1])))
+    v <- suppressWarnings(c(df(y[i1], mu[i1], s[i1], log = TRUE),
+                            if (any(!i1)) pf(y[!i1], mu[!i1], s[!i1], lower.tail = FALSE, log.p = TRUE)))
     if (any(!is.finite(v))) 1e100 else -sum(v)
   }
 }
 
-# Score and Hessian of the competing regressions: derivatives of log f
-# (events) and log S (censored observations) by D(), with the chain rule of
-# the log links
+# Hessian of the competing regressions: derivatives of log f (events) and
+# log S (censored observations) by D(), with the chain rule of the log links
 DERIV_EXPR <- list(
   BURRX = list(
     f = quote(log(log(tau) / log(-expm1(-(s * mu)^2))) + log(2) + 2 * log(s) + log(y) - (s * y)^2 +
@@ -199,7 +304,7 @@ DERIV_EXPR <- list(
   LNORM = list(
     f = quote(-log(y) - log(s) - 0.5 * log(2 * pi) - (log(y) - log(mu) + s * zt)^2 / (2 * s^2)),
     S = quote(log(pnorm(-((log(y) - log(mu)) / s + zt))))))
-score_hessian_family <- function(fam, th, X1, X2, y, d) {
+hessian_family <- function(fam, th, X1, X2, y, d) {
   p1 <- ncol(X1); mu <- exp(drop(X1 %*% th[1:p1])); s <- exp(drop(X2 %*% th[-(1:p1)]))
   ev <- function(x) eval(x, list(y = y, mu = mu, s = s, tau = tau, zt = qnorm(tau)))
   parts <- lapply(DERIV_EXPR[[fam]], function(e) {
@@ -207,11 +312,9 @@ score_hessian_family <- function(fam, th, X1, X2, y, d) {
     list(um = ev(dm), us = ev(ds), hmm = ev(D(dm, "mu")), hms = ev(D(dm, "s")), hss = ev(D(ds, "s")))
   })
   pick <- function(k) ifelse(d == 1, parts$f[[k]], parts$S[[k]])
-  um <- pick("um"); us <- pick("us")
-  w11 <- mu^2 * pick("hmm") + mu * um; w12 <- mu * s * pick("hms"); w22 <- s^2 * pick("hss") + s * us
-  list(U = c(crossprod(X1, mu * um), crossprod(X2, s * us)),
-       H = rbind(cbind(crossprod(X1, w11 * X1), crossprod(X1, w12 * X2)),
-                 cbind(crossprod(X2, w12 * X1), crossprod(X2, w22 * X2))))
+  w11 <- mu^2 * pick("hmm") + mu * pick("um"); w12 <- mu * s * pick("hms"); w22 <- s^2 * pick("hss") + s * pick("us")
+  rbind(cbind(crossprod(X1, w11 * X1), crossprod(X1, w12 * X2)),
+        cbind(crossprod(X2, w12 * X1), crossprod(X2, w22 * X2)))
 }
 
 # ------------------- QEAkash score and Hessian with right censoring (App. A)
@@ -263,22 +366,18 @@ loglik_qeakash <- function(th, X1, X2, y, d) {
   mu <- exp(drop(X1 %*% th[1:p1])); s <- exp(drop(X2 %*% th[-(1:p1)]))
   sum(ifelse(d == 1, dqeakash(y, mu, s, tau, log = TRUE), log(pqeakash(y, mu, s, tau, FALSE))))
 }
-# Newton-Raphson with the analytic Hessian, accepting steps that do not
-# decrease the log-likelihood
-newton <- function(th, X1, X2, y, d, fam = "QEAKASH", it = 30, tol = 1e-9) {
-  loglik <- if (fam == "QEAKASH") function(b) loglik_qeakash(b, X1, X2, y, d) else {
-    nll <- nll_family(fam, X1, X2, y, d); function(b) -nll(b) }
-  uh_fun <- if (fam == "QEAKASH") function(b) score_hessian(b, X1, X2, y, d) else
-    function(b) score_hessian_family(fam, b, X1, X2, y, d)
-  l0 <- loglik(th)
+# Newton-Raphson with the analytic Hessian of the QEAkash, accepting steps
+# that do not decrease the log-likelihood
+newton <- function(th, X1, X2, y, d, it = 30, tol = 1e-9) {
+  l0 <- loglik_qeakash(th, X1, X2, y, d)
   for (k in seq_len(it)) {
-    uh <- uh_fun(th)
+    uh <- score_hessian(th, X1, X2, y, d)
     if (max(abs(uh$U)) < tol) break
     step <- tryCatch(-solve(uh$H, uh$U), error = function(e) NULL)
     if (is.null(step)) break
     f <- 1
     repeat {
-      l1 <- loglik(th + f * step)
+      l1 <- loglik_qeakash(th + f * step, X1, X2, y, d)
       if (is.finite(l1) && l1 >= l0 - 1e-12) break
       f <- f / 2
       if (f < 1e-6) break
@@ -290,14 +389,61 @@ newton <- function(th, X1, X2, y, d, fam = "QEAKASH", it = 30, tol = 1e-9) {
 }
 
 # ------------------------------------------------------- maximum likelihood
-# nlminb from a grid of starting values of sigma, then BFGS and Newton-Raphson
-# iterations with the analytic score and Hessian. Standard errors from the
-# observed information.
-fit_model <- function(fam, X1, X2, y, d, se = TRUE, grid = 10^seq(-12, 2, by = 0.5)) {
-  p1 <- ncol(X1); nll <- nll_family(fam, X1, X2, y, d)
+# gamlss (gamlss.cens with censoring), RS algorithm, mu started at the sample
+# quantile of order tau and sigma at each value of GRID_GAMLSS; the converged
+# fit with the largest log-likelihood is refined by Newton-Raphson (QEAkash)
+# or by nlminb and BFGS (competitors).
+GRID_GAMLSS <- c(1e-8, 1e-6, 1e-4, 1e-3, 1e-2, 0.1, 1, 10)
+fit_gamlss <- function(fam, X1, X2, y, d) {
+  cens <- any(d == 0); null <- ncol(X1) == 1 && ncol(X2) == 1
+  v1 <- colnames(X1)[-1]; v2 <- colnames(X2)[-1]; vars <- unique(c(v1, v2))
+  assign(".reg_data", data.frame(y = y, d = d, cbind(X1, X2)[, vars, drop = FALSE], check.names = FALSE),
+         envir = globalenv())
+  rhs <- function(v) if (length(v)) paste(sprintf("`%s`", v), collapse = " + ") else "1"
+  fmu <- as.formula(paste(if (cens) "Surv(y, d) ~" else "y ~", rhs(v1)))
+  fsig <- as.formula(paste("~", rhs(v2)))
+  fname <- as.name(paste0(fam, "_reg", if (cens) "rc" else ""))
+  q_y <- quantile(y, probs = tau, names = FALSE)
+  q_km <- if (cens) unname(quantile(survfit(Surv(y, d) ~ 1), probs = tau)$quantile)[1] else q_y
+  if (!is.finite(q_km)) q_km <- max(y)
+  starts <- expand.grid(m0 = if (null) c(q_y, q_km) else q_y,
+                        s0 = if (null) c(GRID_GAMLSS, 100, 1000) else GRID_GAMLSS,
+                        step = if (null) c(1, 0.5) else 1)
+  best <- NULL
+  for (k in seq_len(nrow(starts))) {
+    m0 <- starts$m0[k]; s0 <- starts$s0[k]; st <- starts$step[k]
+    cl <- bquote(gamlss(.(fmu), sigma.formula = .(fsig), family = .(fname), data = .reg_data,
+                        mu.start = .(m0), sigma.start = .(s0), method = RS(2000),
+                        control = gamlss.control(n.cyc = 2000, c.crit = 1e-6, mu.step = .(st),
+                                                 sigma.step = .(st), trace = FALSE)))
+    m <- tryCatch(suppressWarnings(eval(cl, globalenv())), error = function(e) NULL)
+    if (!is.null(m) && isTRUE(m$converged) && is.finite(m$G.deviance) &&
+        (is.null(best) || m$G.deviance < best$G.deviance)) best <- m
+  }
+  if (is.null(best)) return(NULL)
+  th0 <- unname(c(coef(best, "mu"), coef(best, "sigma")))
+  nll <- nll_family(fam, X1, X2, y, d)
+  if (fam == "QEAKASH") th <- newton(th0, X1, X2, y, d) else {
+    th <- th0
+    o <- tryCatch(nlminb(th, nll, control = list(iter.max = 1000, eval.max = 2000, rel.tol = 1e-14)),
+                  error = function(e) NULL)
+    if (!is.null(o) && o$objective < nll(th)) th <- o$par
+    o <- tryCatch(optim(th, nll, method = "BFGS", control = list(maxit = 2000, reltol = 1e-14)),
+                  error = function(e) NULL)
+    if (!is.null(o) && o$value < nll(th)) th <- o$par
+  }
+  if (nll(th) > nll(th0)) th <- th0
+  th
+}
+# Direct maximization (nlminb from a grid of starting values of sigma, then
+# BFGS), compared with the gamlss fit for the competitors and for the model
+# with intercepts only; the larger log-likelihood is kept
+GRID_DIRECT <- 10^seq(-12, 2, by = 0.5)
+fit_direct <- function(fam, X1, X2, y, d) {
+  nll <- nll_family(fam, X1, X2, y, d)
   b0 <- coef(lm.fit(X1, log(y))); b0[!is.finite(b0)] <- 0
   best <- NULL
-  for (s0 in grid) {
+  for (s0 in GRID_DIRECT) {
     th0 <- unname(c(b0, log(s0), rep(0, ncol(X2) - 1)))
     if (nll(th0) >= 1e99) next
     o <- tryCatch(nlminb(th0, nll, control = list(iter.max = 500, eval.max = 1000)), error = function(e) NULL)
@@ -307,15 +453,25 @@ fit_model <- function(fam, X1, X2, y, d, se = TRUE, grid = 10^seq(-12, 2, by = 0
   if (is.null(best)) return(NULL)
   o2 <- tryCatch(optim(best$par, nll, method = "BFGS", control = list(maxit = 2000, reltol = 1e-14)),
                  error = function(e) NULL)
-  th <- if (!is.null(o2) && o2$value < best$objective) o2$par else best$par
-  th <- newton(th, X1, X2, y, d, fam)
+  if (!is.null(o2) && o2$value < best$objective) o2$par else best$par
+}
+# Standard errors from the observed information (analytic Hessians)
+fit_model <- function(fam, X1, X2, y, d, se = TRUE) {
+  p1 <- ncol(X1); nll <- nll_family(fam, X1, X2, y, d)
+  th <- fit_gamlss(fam, X1, X2, y, d)
+  if (fam != "QEAKASH" || (ncol(X1) == 1 && ncol(X2) == 1)) {
+    th2 <- fit_direct(fam, X1, X2, y, d)
+    if (!is.null(th2) && (is.null(th) || -nll(th2) > -nll(th) + 1e-6)) th <- th2
+  }
+  if (is.null(th)) return(NULL)
   names(th) <- c(paste0("mu:", colnames(X1)), paste0("sigma:", colnames(X2)))
   mu <- exp(drop(X1 %*% th[1:p1])); s <- exp(drop(X2 %*% th[-(1:p1)]))
   V <- NULL
-  if (se) V <- solve(-(if (fam == "QEAKASH") score_hessian(th, X1, X2, y, d) else
-                         score_hessian_family(fam, th, X1, X2, y, d))$H)
+  if (se) V <- solve(-(if (fam == "QEAKASH") score_hessian(th, X1, X2, y, d)$H else
+                         hessian_family(fam, th, X1, X2, y, d)))
+  pf <- get(paste0("p", fam, "_reg"))
   list(fam = fam, ll = -nll(th), par = th, p = length(th), mu = mu, s = s, V = V, nll = nll,
-       Fy = pmin(pmax(exp(LOGCDF[[fam]](y, mu, s)), 1e-15), 1 - 1e-15))
+       Fy = pmin(pmax(pf(y, mu, s), 1e-15), 1 - 1e-15))
 }
 wald <- function(fit) {
   se <- sqrt(diag(fit$V)); z <- fit$par / se
